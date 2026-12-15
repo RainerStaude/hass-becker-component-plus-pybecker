@@ -37,6 +37,7 @@ MESSAGE = re.compile(
 
 COMMANDS = {b'0': 'RELEASE', b'1': 'HALT', b'2': 'UP', b'4': 'DOWN', b'8': 'TRAIN'}
 COMMUNICATION_TIMEOUT = 0.3
+WRITE_TIMEOUT = 2.0
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -114,6 +115,7 @@ class BeckerConnection():
                 self.device,
                 baudrate=115200,
                 timeout=0,
+                write_timeout=WRITE_TIMEOUT,
                 do_not_open=True
             )
         except serial.SerialException as err:
@@ -136,15 +138,26 @@ class BeckerConnection():
         self._open()
         try:
             self._connection.write(packet)
-        except Exception:
-            # Re-connect on error (covers SerialException and raw OSError on unplug)
-            _LOGGER.debug("Write failed. Try to close and re-open connection to %s", self.device)
+        except Exception as err:
+            # Re-connect on error (covers SerialTimeoutException, SerialException, and raw OSError)
+            _LOGGER.warning(
+                "Write to %s failed (%s). Closing and re-opening connection.",
+                self.device,
+                err,
+            )
             try:
                 self._connection.close()
             except Exception:
                 pass
             self._open()
-            self._connection.write(packet)
+            try:
+                self._connection.write(packet)
+            except Exception:
+                try:
+                    self._connection.close()
+                except Exception:
+                    pass
+                raise
 
     def read(self) -> bytes:
         """Read data."""
