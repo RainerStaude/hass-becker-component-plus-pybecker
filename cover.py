@@ -575,9 +575,18 @@ class BeckerEntity(CoverEntity, RestoreEntity):
 
     @callback
     async def _async_stop_travel(self, _):
-        """Stop the cover callack."""
+        """Stop the cover callback."""
         self._travel_stop()
-        await self._becker.stop(self._channel)
+        try:
+            await self._becker.stop(self._channel)
+        except BeckerConnectionError as err:
+            _LOGGER.error(
+                "Failed to stop cover '%s' (channel %s): %s. "
+                "The RF command may not have been sent.",
+                self._name, self._channel, err
+            )
+            self._attr_current_cover_position = None
+            self.async_write_ha_state()
 
     @callback
     async def _async_update_ha_state(self, _):

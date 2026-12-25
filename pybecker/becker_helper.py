@@ -37,6 +37,7 @@ MESSAGE = re.compile(
 
 COMMANDS = {b'0': 'RELEASE', b'1': 'HALT', b'2': 'UP', b'4': 'DOWN', b'8': 'TRAIN'}
 COMMUNICATION_TIMEOUT = 0.3
+MAX_READ_BUFFER_SIZE = 4096
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -99,13 +100,18 @@ class BeckerConnection():
     # Minimum seconds between full teardown/rebuild attempts of the
     # underlying pyserial object once it gets stuck failing to open.
     RECONNECT_REBUILD_INTERVAL = 10
+    RECONNECT_INITIAL_DELAY = 1.0
+    RECONNECT_MAX_DELAY = 10.0
 
     def __init__(self, device: str) -> None:
         """Initialize connection."""
         self._device, self._is_serial = self._validate_device(device)
         self._connection = self._build_serial()
-        self._last_rebuild_attempt = 0.0
-        self._open()
+        self._last_rebuild_attempt = -self.RECONNECT_REBUILD_INTERVAL
+        self._next_open_attempt = 0.0
+        self._reconnect_delay = self.RECONNECT_INITIAL_DELAY
+        self._was_disconnected = False
+        self._open(force=True)
 
     def _build_serial(self):
         """Create a fresh pyserial Serial object for the configured device."""
@@ -131,52 +137,109 @@ class BeckerConnection():
         """Return device name."""
         return self._device
 
+    def _close_quietly(self) -> None:
+        """Close the underlying pyserial object without propagating errors."""
+        try:
+            self._connection.close()
+        except Exception:  # pylint: disable=broad-except
+            pass
+
+    def _schedule_retry(self) -> None:
+        """Schedule the next reconnect attempt with exponential backoff."""
+        self._next_open_attempt = time.monotonic() + self._reconnect_delay
+        self._reconnect_delay = min(self._reconnect_delay * 2, self.RECONNECT_MAX_DELAY)
+
     def write(self, packet: bytes) -> None:
         """Write data."""
-        self._open()
+        if not self._open(force=True):
+            raise BeckerConnectionError(
+                f"Connection to {self.device} is not open."
+            )
         try:
             self._connection.write(packet)
-        except Exception:
+        except Exception:  # pylint: disable=broad-except
             # Re-connect on error (covers SerialException and raw OSError on unplug)
             _LOGGER.debug("Write failed. Try to close and re-open connection to %s", self.device)
-            try:
-                self._connection.close()
-            except Exception:
-                pass
-            self._open()
+            self._was_disconnected = True
+            self._close_quietly()
+            self._maybe_rebuild()
+            if not self._open(force=True):
+                raise BeckerConnectionError(
+                    f"Connection to {self.device} failed during write."
+                )
             self._connection.write(packet)
 
     def read(self) -> bytes:
         """Read data."""
-        packet = bytes()
-        self._open()
+        if not self._open():
+            return bytes()
         try:
-            packet = self._connection.read(1024)
-        except Exception:
+            return self._connection.read(1024)
+        except Exception as err:  # pylint: disable=broad-except
             # Re-connect on error (covers SerialException and raw OSError on unplug)
-            _LOGGER.debug("Read failed. Try to close and re-open connection to %s", self.device)
-            try:
-                self._connection.close()
-            except Exception:
-                pass
-        return packet
+            if not self._was_disconnected:
+                _LOGGER.warning(
+                    "Read from %s failed (%s). Closing connection and retrying.",
+                    self.device, err
+                )
+            else:
+                _LOGGER.debug(
+                    "Read from %s failed (%s). Closing connection and retrying.",
+                    self.device, err
+                )
+            self._was_disconnected = True
+            self._close_quietly()
+            self._maybe_rebuild()
+            self._schedule_retry()
+            return bytes()
 
-    def _open(self) -> None:
-        if not self._connection.is_open:
-            _LOGGER.debug("Try to open connection.")
-            try:
-                self._connection.open()
-            except serial.SerialException as err:
-                if self.is_serial:
+    def _open(self, force: bool = False) -> bool:
+        if self._connection.is_open:
+            return True
+        if not force and time.monotonic() < self._next_open_attempt:
+            return False
+        _LOGGER.debug("Try to open connection to %s.", self.device)
+        try:
+            self._connection.open()
+        except serial.SerialException as err:
+            if self.is_serial:
+                if not self._was_disconnected:
                     _LOGGER.warning(
                         "Establish connection to %s failed, will retry: %s", self.device, err
                     )
-                    self._maybe_rebuild()
                 else:
-                    _LOGGER.error("Establish connection to %s failed!", self.device)
-            except Exception as err:     # pylint: disable=broad-except
-                _LOGGER.warning("Establish connection to %s failed, will retry: %s", self.device, err)
+                    _LOGGER.debug(
+                        "Retry opening connection to %s failed: %s", self.device, err
+                    )
+                self._was_disconnected = True
                 self._maybe_rebuild()
+            else:
+                if not self._was_disconnected:
+                    _LOGGER.error("Establish connection to %s failed: %s", self.device, err)
+                else:
+                    _LOGGER.debug("Retry opening connection to %s failed: %s", self.device, err)
+                self._was_disconnected = True
+            self._schedule_retry()
+            return False
+        except Exception as err:     # pylint: disable=broad-except
+            if not self._was_disconnected:
+                _LOGGER.warning(
+                    "Establish connection to %s failed, will retry: %s", self.device, err
+                )
+            else:
+                _LOGGER.debug(
+                    "Retry opening connection to %s failed: %s", self.device, err
+                )
+            self._was_disconnected = True
+            self._maybe_rebuild()
+            self._schedule_retry()
+            return False
+        if self._was_disconnected:
+            _LOGGER.info("Re-established connection to %s.", self.device)
+        self._was_disconnected = False
+        self._reconnect_delay = self.RECONNECT_INITIAL_DELAY
+        self._next_open_attempt = 0.0
+        return True
 
     def _maybe_rebuild(self) -> None:
         """Periodically tear down and recreate the underlying pyserial object.
@@ -189,14 +252,11 @@ class BeckerConnection():
         it from scratch periodically works around this without requiring a
         full Home Assistant restart.
         """
-        now = time.time()
+        now = time.monotonic()
         if now - self._last_rebuild_attempt < self.RECONNECT_REBUILD_INTERVAL:
             return
         self._last_rebuild_attempt = now
-        try:
-            self._connection.close()
-        except Exception:  # pylint: disable=broad-except
-            pass
+        self._close_quietly()
         try:
             new_connection = self._build_serial()
         except BeckerConnectionError as err:
@@ -298,7 +358,12 @@ class BeckerCommunicator(threading.Thread):
                 if len(data) > 0:
                     self._timeout = time.time() + COMMUNICATION_TIMEOUT
                 self._read_buffer += data
-                self._parse()
+                try:
+                    self._parse()
+                except Exception as err:   # pylint: disable=broad-except
+                    _LOGGER.exception(
+                        "BeckerCommunicator callback/parse failed (%s). Keeping thread alive.", err
+                    )
             # Get packet from write queue if timeout expired
             if self._timeout < time.time():
                 try:
@@ -331,10 +396,21 @@ class BeckerCommunicator(threading.Thread):
         """Parse received packets and run callback."""
         end = 0
         for data in MESSAGE.finditer(self._read_buffer):
-            self._log(data.group(0), "Received packet: ")
-            self._callback(data)
             end = data.end()
+            self._log(data.group(0), "Received packet: ")
+            try:
+                self._callback(data)
+            except Exception as err:   # pylint: disable=broad-except
+                _LOGGER.exception(
+                    "BeckerCommunicator callback failed (%s). Keeping thread alive.", err
+                )
         self._read_buffer = self._read_buffer[end:]
+        if len(self._read_buffer) > MAX_READ_BUFFER_SIZE:
+            last_stx = self._read_buffer.rfind(STX)
+            if last_stx > 0:
+                self._read_buffer = self._read_buffer[last_stx:]
+            else:
+                self._read_buffer = self._read_buffer[-1024:]
 
     def _log(self, packet: bytes, text: str = "") -> None:
         """Log packets."""
